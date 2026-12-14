@@ -1,0 +1,12 @@
+[package]
+name = "hue_math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "H³ geometry, O+(1,3) isometries, Dirichlet fold, manifold assets"
+
+[dependencies]
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

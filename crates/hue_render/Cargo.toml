@@ -1,0 +1,12 @@
+[package]
+name = "hue_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hyperbolic projection and lighting for Bevy"
+
+[dependencies]
+hue_math.workspace = true
+bevy = { workspace = true }
+hue_physics = { path = "../hue_physics" }

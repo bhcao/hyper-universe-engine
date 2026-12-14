@@ -1,0 +1,10 @@
+[package]
+name = "hue_physics"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+hue_math.workspace = true
+glam.workspace = true
+parry3d-f64 = "0.25"
