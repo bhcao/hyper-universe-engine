@@ -110,7 +110,7 @@ impl Scene {
                 return Err("unstable sphere correction".into());
             }
         }
-        let image = folds[0] * image * folds[1].inverse();
+        let image = folds[0] * image * hue_math::quotient::inverse(folds[1]);
         if !hue_math::is_frame(image) || !impulse.is_finite() {
             return Err("invalid corrected sphere impact".into());
         }

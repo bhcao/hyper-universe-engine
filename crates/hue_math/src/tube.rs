@@ -52,7 +52,7 @@ impl Tube {
             p
         };
         let a = endpoint(g);
-        let b = endpoint(g.inverse());
+        let b = endpoint(crate::quotient::inverse(g));
         let radius = period / (g * a).x.ln();
         let origin = unit(a + b);
         let tangent = unit(a - b);
@@ -119,15 +119,16 @@ impl Tube {
     pub fn frame(&self, p: DVec3) -> DMat4 {
         let origin = self.lift(p.x);
         let point = self.embed(p);
-        let transport =
-            |v| v + (point + origin) * (minkowski(v, point) / (1. - minkowski(origin, point)));
         let t = (p.x - self.offset) / self.radius;
         let (s, c) = (self.twist * p.x / self.period).sin_cos();
-        DMat4::from_cols(
+        crate::transport(
+            DMat4::from_cols(
+                origin,
+                self.origin * t.sinh() + self.tangent * t.cosh(),
+                self.up * c + self.right * s,
+                self.right * c - self.up * s,
+            ),
             point,
-            transport(self.origin * t.sinh() + self.tangent * t.cosh()),
-            transport(self.up * c + self.right * s),
-            transport(self.right * c - self.up * s),
         )
     }
     pub fn coordinates(&self, p: DVec4) -> DVec3 {

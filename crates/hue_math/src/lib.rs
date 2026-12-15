@@ -23,8 +23,8 @@ use glam::{DMat4, DVec3, DVec4};
 use quotient::dot;
 
 pub fn is_frame(f: DMat4) -> bool {
-    let metric = DMat4::from_diagonal(DVec4::new(-1., 1., 1., 1.));
-    f.x_axis.x > 0. && (f.transpose() * metric * f).abs_diff_eq(metric, 1e-7)
+    use quotient::METRIC;
+    f.x_axis.x > 0. && (f.transpose() * METRIC * f).abs_diff_eq(METRIC, 1e-7)
 }
 
 pub fn exp(frame: DMat4, offset: DVec3, radius: f64) -> DVec4 {

@@ -13,12 +13,24 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-use glam::{DMat4, DVec3, DVec4};
+use glam::{DMat3, DMat4, DVec3, DVec4};
 use std::path::Path;
 
 const EPSILON: f64 = 1e-9;
 const ORIGIN: DVec4 = DVec4::X;
-const METRIC: DMat4 = DMat4::from_diagonal(DVec4::new(-1.0, 1.0, 1.0, 1.0));
+pub(crate) const METRIC: DMat4 = DMat4::from_diagonal(DVec4::new(-1.0, 1.0, 1.0, 1.0));
+
+/// Inverse of an O(1,3) isometry, including orientation-reversing lifts.
+pub fn inverse(g: DMat4) -> DMat4 {
+    let sign = DVec4::new(-1., 1., 1., 1.);
+    let t = g.transpose();
+    DMat4::from_cols(
+        -t.x_axis * sign,
+        t.y_axis * sign,
+        t.z_axis * sign,
+        t.w_axis * sign,
+    )
+}
 
 pub fn dot(a: DVec4, b: DVec4) -> f64 {
     a.dot(METRIC * b)
@@ -51,6 +63,39 @@ pub struct FoldedPose {
 }
 
 impl Domain {
+    /// Finite vertices of each Dirichlet face in the unit Klein ball (unordered).
+    pub fn polygons(&self) -> Vec<Vec<DVec3>> {
+        // In the Klein chart each bisector has the equation n.xyz dot p = 1.
+        let planes: Vec<_> = self
+            .faces
+            .iter()
+            .map(|f| DVec3::new(f.0.y, f.0.z, f.0.w) / f.0.x)
+            .collect();
+        let mut polygons = vec![Vec::new(); planes.len()];
+
+        for (i, &a) in planes.iter().enumerate() {
+            for j in i + 1..planes.len() {
+                for k in j + 1..planes.len() {
+                    let matrix = DMat3::from_cols(a, planes[j], planes[k]).transpose();
+                    if matrix.determinant().abs() < 1e-10 {
+                        continue;
+                    }
+                    let v = matrix.inverse() * DVec3::ONE;
+                    if v.length_squared() >= 1. || planes.iter().any(|n| n.dot(v) > 1. + 1e-7) {
+                        continue;
+                    }
+
+                    for index in [i, j, k] {
+                        if !polygons[index].iter().any(|p: &DVec3| p.distance(v) < 1e-6) {
+                            polygons[index].push(v);
+                        }
+                    }
+                }
+            }
+        }
+        polygons
+    }
+
     pub fn face_count(&self) -> usize {
         self.faces.len()
     }
@@ -114,8 +159,7 @@ impl Domain {
         if faces.iter().any(|(n, g)| {
             !n.is_finite()
                 || n.x <= 0.0
-                || !close(g.transpose() * METRIC * *g, METRIC)
-                || g.x_axis.x <= 0.
+                || !crate::is_frame(*g)
                 || (asset.meta.orientable && g.determinant() <= 0.0)
         }) {
             return Err(context("invalid face normal or pairing isometry"));
@@ -273,11 +317,11 @@ impl SeamSpace {
 
 impl FoldedPose {
     pub fn cover_point(self) -> DVec4 {
-        self.transform.inverse() * self.point
+        crate::quotient::inverse(self.transform) * self.point
     }
 
     pub fn error_against(self, reference: Self) -> (f64, f64) {
-        let inverse = self.transform.inverse();
+        let inverse = crate::quotient::inverse(self.transform);
         let angular_error = |actual, expected| {
             let delta = inverse * actual - expected;
             2.0 * (dot(delta, delta).max(0.0).sqrt() / 2.0)
@@ -365,19 +409,35 @@ impl Domain {
         radius: f64,
         budget: usize,
     ) -> Result<Vec<DMat4>, String> {
+        self.flood(eye, metres, radius, budget, |_, _, _| {})
+    }
+    /// Record adjacency while traversing, including alternate paths to visited cells.
+    pub fn flood(
+        &self,
+        eye: DVec4,
+        metres: f64,
+        radius: f64,
+        budget: usize,
+        mut edge: impl FnMut(usize, usize, usize),
+    ) -> Result<Vec<DMat4>, String> {
         if !(metres >= 0. && metres.is_finite() && radius > 0. && radius.is_finite() && budget > 0)
         {
             return Err("invalid neighbourhood".into());
         }
         let (_, fold) = self.representative(eye)?;
         let limit = (metres / radius).sinh() + EPSILON;
-        let mut cells = vec![fold.inverse()];
+        let mut cells = vec![crate::quotient::inverse(fold)];
+        // A deck transform is determined by the image of the origin for a
+        // free action. Keep the matrix tolerance check across bucket edges.
+        let bucket = |g: DMat4| g.x_axis.y * 128.;
+        let mut bins = std::collections::HashMap::<i64, Vec<usize>>::new();
+        bins.insert(bucket(cells[0]).floor() as i64, vec![0]);
         let mut i = 0;
         while i < cells.len() {
             let cell = cells[i];
             i += 1;
-            let local = METRIC * cell.transpose() * METRIC * eye;
-            for &(n, g) in &self.faces {
+            let local = inverse(cell) * eye;
+            for (index, &(n, g)) in self.faces.iter().enumerate() {
                 if dot(local, n) < -limit {
                     continue;
                 }
@@ -385,13 +445,26 @@ impl Domain {
                 if self.faces.iter().any(|&(m, _)| dot(next, m) > limit) {
                     continue;
                 }
-                let lift = cell * METRIC * g.transpose() * METRIC;
-                if cells.iter().any(|c| c.abs_diff_eq(lift, 1e-7)) {
+                let lift = cell * inverse(g);
+                let key = bucket(lift);
+                let lo = (key - 1.28e-5).floor() as i64;
+                let hi = (key + 1.28e-5).floor() as i64;
+                if let Some(id) = (lo..=hi).find_map(|k| {
+                    bins.get(&k)?
+                        .iter()
+                        .copied()
+                        .find(|&id| cells[id].abs_diff_eq(lift, 1e-7))
+                }) {
+                    edge(i - 1, index, id);
                     continue;
                 }
+                edge(i - 1, index, cells.len());
                 if cells.len() >= budget {
                     return Err("neighbourhood budget exhausted".into());
                 }
+                bins.entry(key.floor() as i64)
+                    .or_default()
+                    .push(cells.len());
                 cells.push(lift);
             }
         }

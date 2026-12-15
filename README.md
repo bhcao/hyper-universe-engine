@@ -14,10 +14,10 @@ The [geometry functions](crates/hue_math/src/lib.rs) convert between local offse
 
 | Module | What it does |
 |---|---|
-| [asset](crates/hue_math/src/asset.rs) | Reads and writes manifold files and loads the catalog of orientable and nonorientable maps. |
-| [quotient](crates/hue_math/src/quotient.rs) | Loads a `Domain`, traces seam crossings, finds nearby copies of a region and provides a local coordinate system spanning a seam. |
-| [motion](crates/hue_math/src/motion.rs) | Moves and turns a `Pose`, carrying its local axes and velocity across seams. |
-| [tube](crates/hue_math/src/tube.rs) | Places objects along a closed geodesic using distance along the loop and offsets from it. Useful for tracks and corridors. |
+| [Asset](crates/hue_math/src/asset.rs) | Reads and writes manifold files and loads the catalog of orientable and nonorientable maps. |
+| [Quotient](crates/hue_math/src/quotient.rs) | Loads a `Domain`, traces seam crossings, finds nearby copies of a region and provides a local coordinate system spanning a seam. |
+| [Motion](crates/hue_math/src/motion.rs) | Moves and turns a `Pose`, carrying its local axes and velocity across seams. |
+| [Tube](crates/hue_math/src/tube.rs) | Places objects along a closed geodesic using distance along the loop and offsets from it. Useful for tracks and corridors. |
 
 ### `hue_physics` — Collision and simulation
 
@@ -25,9 +25,12 @@ One `Scene` holds static geometry and moving bodies. Both math and physics run w
 
 | Capability | What it does |
 |---|---|
-| [Scene queries](crates/hue_physics/src/lib.rs) | Casts rays and sweeps capsules against boxes, triangle meshes and rigid bodies across seams. Spatial indices prune distant objects and triangles. |
-| [Character motion](crates/hue_physics/src/dynamics.rs) | Moves a foot-anchored capsule under acceleration and reports contacts, grounded state and seam crossings. Use a rigid body for two-way pushes. |
+| [Scene queries](crates/hue_physics/src/lib.rs) | Casts rays and sweeps capsules against boxes, triangle meshes and rigid bodies across seams. Use `ray_all` for ordered hits and [convex queries](crates/hue_physics/src/query.rs) for `sweep`, `overlaps` and `nearest_point`. |
+| [Gravity](crates/hue_physics/src/gravity.rs) | Add boxed fields to `Scene::gravity`. Both `integrate` and `step` sample them in the body frame. Rigid substeps share a spatial index of attractor images through `gravity_batch`. Use `Directional` with a local terrain frame or `Central` with a softened attractor. |
+| [Character motion](crates/hue_physics/src/dynamics.rs) | Moves a foot-anchored capsule under acceleration and reports contacts, grounded state and seam crossings. For controlled walking, call [Character::walk](crates/hue_physics/src/character.rs) after the physics step with a local displacement including gravity. It handles stairs, slope limits, ground snap and moving supports. |
 | [Rigid bodies](crates/hue_physics/src/world.rs) | Simulates spheres, boxes, convex hulls and tessellated capsules with rotation, friction, bounce and stacking. |
+| [Filters and events](crates/hue_physics/src/world.rs) | Set `CollisionFilter` by object ID. Both layer masks must match. Sensors report overlaps without applying impulses. Read `Scene::events()` after each successful step. |
+| [Mass properties](crates/hue_physics/src/rigid/convex.rs) | `Convex::mass_properties` returns volume, centroid, mass and inertia in the local metre approximation. `Scene::insert_dynamic` fits a body and matching collider to the principal axes at the centroid. |
 | [Joints](crates/hue_physics/src/rigid.rs) | Connects bodies with ball, distance, hinge or fixed constraints, including across seams. |
 
 ### `hue_render` — Bevy integration
@@ -36,11 +39,11 @@ Use indexed triangle meshes and `StandardMaterial` with Bevy’s forward rendere
 
 | Module | What it does |
 |---|---|
-| [projection](crates/hue_render/src/projection.rs) and [gpu](crates/hue_render/src/gpu.rs) | Project `HyperMesh` sources relative to the observer. Set the view range and fade distance, or select CPU projection. |
-| [camera](crates/hue_render/src/camera.rs) | Supports first-person and chase views, target tracking, zoom and clipping planes. |
-| [emitters](crates/hue_render/src/emitters.rs) | Adds point, spot and sky lights with curved-space illumination and optional shadows. |
-| [transport](crates/hue_render/src/transport.rs) | Uses the physics scene for visibility, samples diffuse and mirror reflections and bakes indirect light for static receivers. |
-| [lod](crates/hue_render/src/lod.rs) | Switches ordinary Bevy `Mesh3d` assets by camera distance. |
+| [Projection](crates/hue_render/src/projection.rs) and [gpu](crates/hue_render/src/gpu.rs) | Project `HyperMesh` sources relative to the observer. GPU lifts share a baked mesh per source and winding. Bevy handles GPU culling, compaction and indirect batches on supported devices. Set the view range and fade distance, or select CPU projection. |
+| [Camera](crates/hue_render/src/camera.rs) | Supports first-person and chase views, target tracking, zoom and clipping planes. |
+| [Emitters](crates/hue_render/src/emitters.rs) | Adds point, spot and sky lights with curved-space illumination and optional shadows. Curved lights use a 3D Klein grid with a direct scan for small or dense lists. |
+| [Transport](crates/hue_render/src/transport.rs) | Uses the physics scene for visibility, samples diffuse and mirror reflections and bakes indirect light for static receivers. |
+| [Visibility](crates/hue_render/src/projection_visibility.rs) | Caches the cell graph, narrows visibility through successive face pairs and queries separate static and moving object BVHs. Use `ScreenLod` to choose meshes by projected size and `VisibilityStats` to inspect the result. |
 
 ## Quick start
 

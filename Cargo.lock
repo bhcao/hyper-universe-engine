@@ -3381,6 +3381,7 @@ dependencies = [
  "glam 0.33.12",
  "hue_math",
  "parry3d-f64",
+ "wide",
 ]
 
 [[package]]
@@ -3388,6 +3389,7 @@ name = "hue_render"
 version = "0.1.0"
 dependencies = [
  "bevy",
+ "bytemuck",
  "hue_math",
  "hue_physics",
 ]

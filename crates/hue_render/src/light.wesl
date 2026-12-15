@@ -101,7 +101,24 @@ fn transport_light(p: PbrInput) -> vec3<f32> {
     let normal = unit_tangent(vec4<f32>(dot(k, p.N), p.N));
     let eye = unit_tangent(vec4<f32>(1.0, 0.0, 0.0, 0.0) - position.x * position);
     var radiance = vec3<f32>(0.0);
-    for(var i = 0u; i < u32(hue[0].y); i++) {
+    let count = u32(hue[0].y);
+    let header = 1u + 4u * count;
+    let n = u32(hue[header].x);
+    var start = 0u;
+    var end = count;
+    if n > 0u {
+        let cell =
+            vec3<u32>(clamp((k + 1.0) * (0.5 * f32(n)), vec3<f32>(0.0), vec3<f32>(f32(n - 1u))));
+        let bin = hue[header + 1u + cell.x + n * (cell.y + n * cell.z)];
+        start = u32(bin.x);
+        end = start + u32(bin.y);
+    }
+    for(var slot = start; slot < end; slot++) {
+        var i = slot;
+        if n > 0u {
+            let ids = hue[header + 1u + n * n * n + slot / 4u];
+            i = u32(ids[slot % 4u]);
+        }
         let j = 1u + i * 4u;
         let source = hue[j];
         let power = hue[j + 1u];

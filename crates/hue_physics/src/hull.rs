@@ -104,7 +104,7 @@ fn clip_ball(
     radius: f64,
     r: f64,
 ) -> Option<(f64, DVec4)> {
-    let local = frame.inverse();
+    let local = hue_math::quotient::inverse(frame);
     let project = |q: DVec4| DVec3::new(q.y, q.z, q.w) * (r / q.x);
     let a = a.map(|p| local * p);
     let b = b.map(|p| local * p);

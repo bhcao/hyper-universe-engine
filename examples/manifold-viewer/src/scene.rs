@@ -78,6 +78,11 @@ pub fn rebuild(
             .spawn((
                 Source(0),
                 HyperMesh(cube.clone(), palette[index].clone()),
+                hue_render::projection::ScreenLod {
+                    radius: half.length(),
+                    min: if viewer.fast { 8. } else { 0. },
+                    max: f64::INFINITY,
+                },
                 Transform::from_translation(pos).with_scale(size),
             ))
             .id();

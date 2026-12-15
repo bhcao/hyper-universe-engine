@@ -201,3 +201,34 @@ fn hot_reload_rebuilds_projected_topology() {
         4
     );
 }
+
+#[test]
+fn moving_source_refits_without_rebuilding_static_geometry() {
+    let mut app = app();
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::default());
+    let moving = app
+        .world_mut()
+        .spawn(HyperMesh(mesh.clone(), default()))
+        .id();
+    app.world_mut().spawn(HyperMesh(mesh, default()));
+    app.update();
+    for x in 1..=8 {
+        app.world_mut()
+            .get_mut::<Transform>(moving)
+            .unwrap()
+            .translation
+            .x = x as f32;
+        app.world_mut()
+            .resource_mut::<HyperView>()
+            .look_from(DVec3::X * (x as f64 * 0.1));
+        app.update();
+    }
+    let stats = app.world().resource::<VisibilityStats>();
+    assert_eq!(stats.rebuilds, 2);
+    assert_eq!(stats.refits, 7);
+    assert_eq!(stats.cache_hits, 8);
+    assert!(stats.visible >= 2);
+}

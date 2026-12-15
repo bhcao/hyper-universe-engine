@@ -5,6 +5,7 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+wide = {version="0.7", default-features=false}
 hue_math.workspace = true
 glam.workspace = true
 parry3d-f64 = "0.25"

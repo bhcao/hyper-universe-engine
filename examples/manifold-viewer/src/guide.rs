@@ -37,19 +37,24 @@ pub enum Label {
 
 pub fn setup(mut commands: Commands, mut config: ResMut<GizmoConfigStore>) {
     config.config_mut::<DefaultGizmoConfigGroup>().0.line.width = 1.6;
-    commands
-        .spawn((Camera3d::default(), CameraRig::default()))
-        .with_children(|c| {
-            c.spawn((
-                Headlamp,
-                SpotLight {
-                    intensity: 75000.,
-                    range: 12.,
-                    ..default()
-                },
-                Visibility::Hidden,
-            ));
-        });
+    let mut camera = commands.spawn((Camera3d::default(), CameraRig::default()));
+    if !std::env::args().any(|arg| arg == "--no-hiz") {
+        camera.insert((
+            bevy::core_pipeline::prepass::DepthPrepass,
+            bevy::render::occlusion_culling::OcclusionCulling,
+        ));
+    }
+    camera.with_children(|c| {
+        c.spawn((
+            Headlamp,
+            SpotLight {
+                intensity: 75000.,
+                range: 12.,
+                ..default()
+            },
+            Visibility::Hidden,
+        ));
+    });
     for (label, y, size, color) in [
         (Label::Header, 32., 15., CYAN),
         (Label::Title, 64., 36., TEXT),
@@ -97,11 +102,14 @@ pub struct Headlamp;
 
 pub fn draw(
     mut gizmos: Gizmos,
-    viewer: Res<Viewer>,
+    (viewer, metrics): (Res<Viewer>, Res<crate::metrics::Metrics>),
     rig: Single<&CameraRig>,
     mut labels: Query<(&Label, &mut Text, &mut Visibility), Without<Headlamp>>,
     mut lamp: Single<&mut Visibility, With<Headlamp>>,
-    stats: Option<Res<ProjectionStats>>,
+    (stats, visibility_stats): (
+        Option<Res<ProjectionStats>>,
+        Res<hue_render::projection::VisibilityStats>,
+    ),
     cpu: Option<Res<hue_render::projection::CpuProjection>>,
 ) {
     let v = &*viewer;
@@ -233,6 +241,22 @@ pub fn draw(
                     ),
                 };
                 if v.debug {
+                    line += &format!(
+                        "\n{} shared meshes / {} MDI sets\n{} us CPU / {} cover hits\n{}\n{:.1} lights per cluster",
+                        visibility_stats.shared_meshes,
+                        metrics.sets(),
+                        visibility_stats.projection_us,
+                        visibility_stats.cache_hits,
+                        metrics.timing(),
+                        stats.as_ref().map_or(0., |s| s.mean_lights)
+                    );
+                    line += &format!(
+                        "\n{} cells / {} portals skipped\n{} nodes / {} LOD skips",
+                        visibility_stats.cells,
+                        visibility_stats.portals_rejected,
+                        visibility_stats.nodes,
+                        visibility_stats.lod_rejected
+                    );
                     line += &format!(
                         "\n{}   /   {}   /   mask {:04b}\n{} mesh images   /   {} light images",
                         if cpu.is_some() { "CPU" } else { "GPU" },

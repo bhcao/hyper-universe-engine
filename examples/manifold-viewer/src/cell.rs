@@ -14,7 +14,7 @@
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 //! Reconstruct the convex Dirichlet cell in the unit Klein ball.
-use bevy::math::{DMat3, DMat4, DVec3, DVec4};
+use bevy::math::{DMat4, DVec3, DVec4};
 use hue_math::{
     asset::Asset,
     quotient::{Domain, distance},
@@ -46,41 +46,21 @@ pub fn lift(v: DVec3) -> DVec4 {
 impl Cell {
     pub fn new(asset: &Asset) -> Result<Self, String> {
         let domain = Domain::from_asset(asset)?;
-        // In the Klein chart each bisector has the equation n.xyz dot p = 1.
-        let planes: Vec<_> = asset
-            .faces
+        let polygons = domain.polygons();
+        let extent = polygons
             .iter()
-            .map(|f| spatial(f.normal) / f.normal.x)
-            .collect();
-        let mut polygons = vec![Vec::new(); planes.len()];
-        let mut extent: f64 = 0.;
-        for (i, &a) in planes.iter().enumerate() {
-            for j in i + 1..planes.len() {
-                for k in j + 1..planes.len() {
-                    let matrix = DMat3::from_cols(a, planes[j], planes[k]).transpose();
-                    if matrix.determinant().abs() < 1e-10 {
-                        continue;
-                    }
-                    let v = matrix.inverse() * DVec3::ONE;
-                    if v.length_squared() >= 1. || planes.iter().any(|n| n.dot(v) > 1. + 1e-7) {
-                        continue;
-                    }
-                    extent = extent.max(v.length());
-                    for index in [i, j, k] {
-                        if !polygons[index].iter().any(|p: &DVec3| p.distance(v) < 1e-6) {
-                            polygons[index].push(v);
-                        }
-                    }
-                }
-            }
-        }
+            .flatten()
+            .map(|v| v.length())
+            .fold(0., f64::max);
         let mut faces = Vec::new();
         for (i, mut vertices) in polygons.into_iter().enumerate() {
             if vertices.len() < 3 {
                 return Err(format!("{}: face {i} is not a bounded polygon", domain.id));
             }
             let center = vertices.iter().sum::<DVec3>() / vertices.len() as f64;
-            let (x, y) = planes[i].normalize().any_orthonormal_pair();
+            let (x, y) = spatial(asset.faces[i].normal)
+                .normalize()
+                .any_orthonormal_pair();
             let angle = |p: DVec3| y.dot(p - center).atan2(x.dot(p - center));
             vertices.sort_by(|a, b| angle(*a).total_cmp(&angle(*b)));
             let fold = DMat4::from_cols_array_2d(&asset.faces[i].pairing);
@@ -125,7 +105,7 @@ impl Face {
     /// to the neighbouring image of the same centre. Keep the frame parallel.
     pub fn passage(&self, t: f64) -> DMat4 {
         let seam = lift(self.center());
-        let adjacent = self.fold.inverse().x_axis;
+        let adjacent = hue_math::quotient::inverse(self.fold).x_axis;
         let (frame, to, u) = if t <= 0.5 {
             (DMat4::IDENTITY, seam, t * 2.)
         } else {

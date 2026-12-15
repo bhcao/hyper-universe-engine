@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Hyperbolic projection and lighting for Bevy"
 
 [dependencies]
+bytemuck = "1"
 hue_math.workspace = true
 bevy = { workspace = true }
 hue_physics = { path = "../hue_physics" }

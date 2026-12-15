@@ -49,6 +49,16 @@ impl Scene {
         acceleration: DVec3,
         dt: f64,
     ) -> Result<Step, String> {
+        self.integrate_filtered(space, body, acceleration, dt, crate::Layers::default())
+    }
+    pub fn integrate_filtered(
+        &self,
+        space: &Domain,
+        body: &mut Body,
+        acceleration: DVec3,
+        dt: f64,
+        layers: crate::Layers,
+    ) -> Result<Step, String> {
         if !(dt > 0.
             && dt.is_finite()
             && acceleration.is_finite()
@@ -62,7 +72,7 @@ impl Scene {
             return Err("invalid body or time step".into());
         }
         let mut pose = body.pose;
-        pose.velocity += acceleration * dt;
+        pose.velocity += (acceleration + self.gravity_at(space, pose.frame)?.acceleration) * dt;
         let mut step = Step::default();
         let mut time = dt;
         for _ in 0..6 {
@@ -74,16 +84,16 @@ impl Scene {
             let length = speed * time;
             let start = pose.frame;
             let end = start * boost(pose.velocity * time, self.radius)?;
-            let Some(hit) = self.cast(space, start, end, body.shape)? else {
+            let Some(hit) =
+                self.cast_where(space, start, end, body.shape, |_, f| f.blocks(layers))?
+            else {
                 step.crossings
                     .extend(pose.advance(space, self.radius, time)?.faces);
                 time = 0.;
                 break;
             };
             // Convert homogeneous interpolation to geodesic arc length.
-            let u = length / self.radius;
-            let t = hit.fraction;
-            let arc = self.radius * (t * u.sinh() / (1. - t + t * u.cosh())).atanh();
+            let arc = hit.travel(length, self.radius);
             let contact_frame = start * boost(pose.velocity * (arc / speed), self.radius)?;
             let n = components(contact_frame, hit.normal).normalize_or_zero();
             let used = ((arc - 0.0001).max(0.) / speed).min(time);

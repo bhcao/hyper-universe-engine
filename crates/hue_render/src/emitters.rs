@@ -19,7 +19,7 @@ use bevy::{
     math::{DMat4, DVec3},
     prelude::*,
 };
-use hue_math::{motion::tangent, quotient::distance};
+use hue_math::{motion::tangent, quotient::dot};
 use std::collections::HashMap;
 
 #[derive(Component, Clone)]
@@ -93,7 +93,7 @@ impl LightPool {
             }
             false
         });
-        let inverse = view.eye.inverse();
+        let inverse = hue_math::quotient::inverse(view.eye);
         for (e, light, tr, visibility, basis) in lamps {
             let pool = self.0.entry(e).or_default();
             if let Emitter::Sky(sun) = light {
@@ -149,9 +149,9 @@ impl LightPool {
                 && let Ok((center, fold)) = view.domain.representative(frame.x_axis)
             {
                 for &cell in cells {
-                    let d = distance(view.radius, view.eye.x_axis, cell * center);
+                    let cosh = -dot(view.eye.x_axis, cell * center);
                     let reach = light.reach();
-                    if d >= view.range + reach {
+                    if cosh >= ((view.range + reach) / view.radius).cosh() {
                         continue;
                     }
                     let relative = inverse * cell * fold * frame;
@@ -168,7 +168,11 @@ impl LightPool {
                     }
                     let mut entity = commands.entity(pool[count]);
                     entity.remove::<DirectionalLight>().insert(image);
-                    let fade = view.fade((d - reach).max(0.));
+                    let fade = if view.fade_start.is_some() {
+                        view.fade((view.radius * cosh.max(1.).acosh() - reach).max(0.))
+                    } else {
+                        1.
+                    };
                     if curved {
                         let (color, flux, radius, outer, inner, shadows) = match light {
                             Emitter::Sky(_) => unreachable!(),

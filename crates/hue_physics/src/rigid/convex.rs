@@ -201,7 +201,7 @@ impl Convex {
         if !(margin >= 0. && margin.is_finite() && is_frame(a) && is_frame(b)) {
             return Err("invalid contact query".into());
         }
-        if distance(r, a.x_axis, b.x_axis) > range {
+        if -hue_math::quotient::dot(a.x_axis, b.x_axis) > ((range) / r).cosh() {
             return Ok(Vec::new());
         }
         self.manifold(other, frames, r, margin)
@@ -239,6 +239,136 @@ impl Convex {
             }
             return Ok(points);
         }
+        self.in_chart(other, frames, r, |first, projected| {
+            let mut patches: Vec<ContactManifold<(), ()>> = Vec::new();
+            DefaultQueryDispatcher
+                .contact_manifolds(
+                    &Isometry3::identity(),
+                    first,
+                    projected,
+                    margin,
+                    &mut patches,
+                    &mut None,
+                )
+                .map_err(|_| "unsupported convex manifold")?;
+            let mut result = Vec::new();
+            for patch in patches {
+                let n = DVec3::from_slice(patch.local_n1.as_slice());
+                for hit in patch.points {
+                    let lift = |v: Point3<f64>| {
+                        let q = DVec4::new(r, v.x, v.y, v.z);
+                        a * (q / (-dot(q, q)).sqrt())
+                    };
+                    let x = lift(hit.local_p1);
+                    let y = lift(hit.local_p2);
+                    let separation = hit.dist.signum() * distance(r, x, y);
+                    if separation > margin {
+                        continue;
+                    }
+                    let mid = x + y;
+                    let point = mid / (-dot(mid, mid)).sqrt();
+                    // Lift the covector of the separating plane through the midpoint.
+                    let normal = a * DVec4::new(
+                        n.dot(components(a, point)) / -dot(a.x_axis, point),
+                        n.x,
+                        n.y,
+                        n.z,
+                    );
+                    let normal = normal / dot(normal, normal).sqrt();
+                    let arms = frames.map(|f| log(f, point, r));
+                    if !normal.is_finite()
+                        || !separation.is_finite()
+                        || !arms.iter().all(|v| v.is_finite())
+                    {
+                        return Err("unstable convex contact".into());
+                    }
+                    result.push(Contact {
+                        point,
+                        normal,
+                        arms,
+                        separation,
+                    });
+                }
+            }
+            Ok(result)
+        })
+    }
+    /// Reject a grazing pass if a fixed supporting plane separates the
+    /// entire path. The moving centre traces a normalized hyperbolic chord.
+    pub(crate) fn separates(
+        &self,
+        frame: DMat4,
+        ends: [DVec4; 2],
+        radius: f64,
+        length: f64,
+        r: f64,
+    ) -> bool {
+        let plane_clear = |axis: DVec3, offset: f64| {
+            let n = frame * DVec4::new(offset / r, axis.x, axis.y, axis.z);
+            let bound = (radius / r).sinh() * dot(n, n).sqrt() * (0.5 * length / r).cosh() + 1e-10;
+            ends.iter().all(|p| dot(*p, n) > bound)
+        };
+        match &self.geometry {
+            Geometry::Ball(_) => false,
+            Geometry::Face([a, b, c]) => {
+                let normal = (*b - *a).cross(*c - *a).normalize();
+                plane_clear(normal, normal.dot(*a)) || plane_clear(-normal, -normal.dot(*a))
+            }
+            Geometry::Poly(poly) => poly.0.faces().iter().any(|face| {
+                let index = poly.0.vertices_adj_to_face()[face.first_vertex_or_edge as usize];
+                let axis = DVec3::from_slice(face.normal.as_slice());
+                plane_clear(
+                    axis,
+                    axis.dot(DVec3::from_slice(
+                        poly.0.points()[index as usize].coords.as_slice(),
+                    )),
+                )
+            }),
+        }
+    }
+
+    /// Klein projection contracts metric lengths, so the projected distance
+    /// bounds the safe advance from below. Center the chart on any sphere.
+    pub(crate) fn gap(&self, other: &Self, frames: [DMat4; 2], r: f64) -> Result<f64, String> {
+        if let Geometry::Ball(b) = other.geometry {
+            if let Geometry::Ball(a) = self.geometry {
+                return Ok((distance(r, frames[0].x_axis, frames[1].x_axis) - a - b).max(0.));
+            }
+            return other.gap(self, [frames[1], frames[0]], r);
+        }
+        self.in_chart(other, frames, r, |a, b| {
+            parry3d_f64::query::distance(&Isometry3::identity(), a, &Isometry3::identity(), b)
+                .map_err(|_| "unsupported shape distance".into())
+        })
+    }
+    pub(crate) fn nearest(&self, eye: DMat4, frame: DMat4, r: f64) -> Result<DVec4, String> {
+        if let Geometry::Ball(radius) = self.geometry {
+            let v = log(eye, frame.x_axis, r);
+            return Ok(hue_math::exp(
+                eye,
+                v.normalize_or_zero() * (v.length() - radius).max(0.),
+                r,
+            ));
+        }
+        // Radial distance from the origin is monotone in Klein coordinates.
+        let probe = Self::sphere(1.)?;
+        probe.in_chart(self, [eye, frame], r, |_, shape| {
+            let p = shape.project_local_point(&Point3::origin(), true).point;
+            let v = DVec4::new(r, p.x, p.y, p.z);
+            let q = eye * (v / (-dot(v, v)).sqrt());
+            if !q.is_finite() {
+                return Err("nearest point beyond chart precision".into());
+            }
+            Ok(q)
+        })
+    }
+    fn in_chart<T>(
+        &self,
+        other: &Self,
+        [a, b]: [DMat4; 2],
+        r: f64,
+        query: impl FnOnce(&dyn Shape, &dyn Shape) -> Result<T, String>,
+    ) -> Result<T, String> {
         let ball;
         let first: &dyn Shape = match &self.geometry {
             Geometry::Poly(poly) => &poly.0,
@@ -284,57 +414,7 @@ impl Convex {
             }
             Geometry::Ball(_) => unreachable!(),
         };
-        let mut patches: Vec<ContactManifold<(), ()>> = Vec::new();
-        DefaultQueryDispatcher
-            .contact_manifolds(
-                &Isometry3::identity(),
-                first,
-                projected,
-                margin,
-                &mut patches,
-                &mut None,
-            )
-            .map_err(|_| "unsupported convex manifold")?;
-        let mut result = Vec::new();
-        for patch in patches {
-            let n = DVec3::from_slice(patch.local_n1.as_slice());
-            for hit in patch.points {
-                let lift = |v: Point3<f64>| {
-                    let q = DVec4::new(r, v.x, v.y, v.z);
-                    a * (q / (-dot(q, q)).sqrt())
-                };
-                let x = lift(hit.local_p1);
-                let y = lift(hit.local_p2);
-                let separation = hit.dist.signum() * distance(r, x, y);
-                if separation > margin {
-                    continue;
-                }
-                let mid = x + y;
-                let point = mid / (-dot(mid, mid)).sqrt();
-                // Lift the covector of the separating plane through the midpoint.
-                let normal = a * DVec4::new(
-                    n.dot(components(a, point)) / -dot(a.x_axis, point),
-                    n.x,
-                    n.y,
-                    n.z,
-                );
-                let normal = normal / dot(normal, normal).sqrt();
-                let arms = frames.map(|f| log(f, point, r));
-                if !normal.is_finite()
-                    || !separation.is_finite()
-                    || !arms.iter().all(|v| v.is_finite())
-                {
-                    return Err("unstable convex contact".into());
-                }
-                result.push(Contact {
-                    point,
-                    normal,
-                    arms,
-                    separation,
-                });
-            }
-        }
-        Ok(result)
+        query(first, projected)
     }
 }
 
@@ -345,4 +425,92 @@ pub struct Contact {
     pub normal: DVec4,
     pub arms: [DVec3; 2],
     pub separation: f64,
+}
+
+/// Uniform density in the local metric approximation (Klein metres for
+/// polyhedra). Inertia is about the centroid in the original local axes.
+#[derive(Clone, Copy, Debug)]
+pub struct MassProperties {
+    pub volume: f64,
+    pub center: DVec3,
+    pub mass: f64,
+    pub inertia: glam::DMat3,
+    pub principal_axes: glam::DQuat,
+    pub principal_moments: DVec3,
+}
+impl Convex {
+    pub fn mass_properties(&self, density: f64) -> Result<MassProperties, String> {
+        if !(density.is_finite() && density > 0.) {
+            return Err("expected positive density".into());
+        }
+        let props = match &self.geometry {
+            Geometry::Ball(radius) => Ball::new(*radius).mass_properties(density),
+            Geometry::Poly(poly) => poly.0.mass_properties(density),
+            Geometry::Face(_) => return Err("a triangle has no solid volume".into()),
+        };
+        let mass = props.mass();
+        let center = DVec3::from_slice(props.local_com.coords.as_slice());
+        let inertia = glam::DMat3::from_cols_slice(props.reconstruct_inertia_matrix().as_slice());
+        let principal_moments = DVec3::from_slice(props.principal_inertia().as_slice());
+        let q = props.principal_inertia_local_frame;
+        let principal_axes = glam::DQuat::from_xyzw(q.i, q.j, q.k, q.w);
+        let volume = mass / density;
+        if !(mass > 0.
+            && mass.is_finite()
+            && volume > 0.
+            && volume.is_finite()
+            && center.is_finite()
+            && inertia.is_finite()
+            && principal_axes.is_normalized()
+            && principal_moments.is_finite()
+            && principal_moments.min_element() > 0.)
+        {
+            return Err("degenerate mass properties".into());
+        }
+        Ok(MassProperties {
+            mass,
+            volume,
+            center,
+            inertia,
+            principal_axes,
+            principal_moments,
+        })
+    }
+    /// Return the solver body and matching shape in its principal frame.
+    /// Reproject vertices so moving the origin preserves the physical hull.
+    pub fn dynamic(
+        &self,
+        frame: DMat4,
+        r: f64,
+        density: f64,
+    ) -> Result<(super::RigidBody, Self), String> {
+        self.radius(r)?;
+        let props = self.mass_properties(density)?;
+        let offset = props.center / r;
+        let point =
+            DVec4::new(1., offset.x, offset.y, offset.z) / (1. - offset.length_squared()).sqrt();
+        let local = hue_math::motion::rotate(
+            hue_math::transport(DMat4::IDENTITY, point),
+            props.principal_axes,
+        );
+        let body = super::RigidBody::dynamic(frame * local, props.mass, props.principal_moments)?;
+        let mut shape = self.clone();
+        if let Geometry::Poly(poly) = &self.geometry {
+            let inv = hue_math::quotient::inverse(local);
+            let vertices: Vec<_> = poly
+                .0
+                .points()
+                .iter()
+                .map(|p| {
+                    let v = inv * DVec4::new(r, p.x, p.y, p.z);
+                    DVec3::new(v.y, v.z, v.w) * (r / v.x)
+                })
+                .collect();
+            shape = Self::hull(&vertices)?;
+            shape.friction = self.friction;
+            shape.restitution = self.restitution;
+            shape.radius(r)?;
+        }
+        Ok((body, shape))
+    }
 }

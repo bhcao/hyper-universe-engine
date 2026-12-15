@@ -14,11 +14,16 @@
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 mod broad;
+mod character;
+pub use character::Character;
+mod query;
+pub use query::{NearestPoint, SweepHit};
 mod bvh;
 mod world;
 pub use broad::BroadPhaseStats;
 use rigid::Convex;
 use std::sync::OnceLock;
+pub use world::{CollisionEvent, CollisionFilter, Layers, Phase};
 mod pair;
 pub use pair::{Impact, Sphere};
 mod dynamics;
@@ -102,12 +107,15 @@ use hue_math::quotient::{Domain, distance, dot};
 
 /// A geodesic box in a local Klein chart. Keep one canonical frame per solid.
 struct Collider {
+    filter: CollisionFilter,
     shape: Convex,
     frame: DMat4,
     hull: Hull,
     extent: f64,
 }
+pub mod gravity;
 pub struct Scene {
+    pub gravity: Vec<Box<dyn gravity::GravityField>>,
     radius: f64,
     objects: Vec<Collider>,
     boxes: Vec<usize>,
@@ -157,6 +165,7 @@ impl Scene {
         }
         Ok(Self {
             radius,
+            gravity: vec![],
             objects: vec![],
             boxes: vec![],
             box_tree: OnceLock::new(),
@@ -177,6 +186,7 @@ impl Scene {
         let object = Collider::new(domain, self.radius, frame, shape)?;
         self.reach = self.reach.max(object.extent);
         self.box_tree.take();
+        self.wake_all();
         self.boxes.push(self.objects.len());
         self.objects.push(object);
         Ok(self.objects.len() - 1)
@@ -209,8 +219,9 @@ impl Scene {
             }
             let size = points.iter().map(|v| v.length()).fold(0., f64::max);
             let extent = self.radius * (size / self.radius).atanh();
-            bounds.push(bvh::Bounds::of(&points));
+            bounds.push(bvh::bounds(&points));
             pending.push(Collider {
+                filter: CollisionFilter::default(),
                 frame: fold * frame,
                 hull: Hull::triangle(points)?,
                 shape: Convex::triangle(points, size),
@@ -219,11 +230,12 @@ impl Scene {
         }
         let first = self.objects.len();
         let extent = pending.iter().map(|c| c.extent).fold(0., f64::max);
-        let root = bvh::Bounds::ball((fold * frame).x_axis, self.radius, extent);
+        let root = bvh::ball((fold * frame).x_axis, self.radius, extent);
         self.mesh_tree.take();
         self.trees
             .push((bvh::Tree::new(fold * frame, first, bounds), root));
         self.reach = self.reach.max(extent);
+        self.wake_all();
         self.objects.extend(pending);
         Ok(first..self.objects.len())
     }
@@ -239,68 +251,124 @@ impl Scene {
         b: DMat4,
         body: Capsule,
     ) -> Result<Option<Contact>, String> {
-        self.cast_counted(domain, a, b, body, &mut 0)
+        self.cast_where(domain, a, b, body, |_, f| f.blocks(Layers::default()))
     }
-    /// Count narrow-phase candidates across all lifts for profiling.
-    pub fn cast_counted(
+    /// Query predicate replaces the default solid-only filter.
+    pub fn cast_where(
         &self,
         domain: &Domain,
         a: DMat4,
         b: DMat4,
         body: Capsule,
-        candidates: &mut usize,
+        include: impl FnMut(usize, CollisionFilter) -> bool,
     ) -> Result<Option<Contact>, String> {
-        *candidates = 0;
+        let mut best: Option<Contact> = None;
+        self.visit_cast(domain, a, b, body, include, |hit| {
+            if best.is_none_or(|old| hit.fraction < old.fraction) {
+                best = Some(hit)
+            }
+        })?;
+        Ok(best)
+    }
+    /// One entry per intersected object image, sorted along the ray.
+    pub fn ray_all(
+        &self,
+        domain: &Domain,
+        a: DMat4,
+        b: DMat4,
+        include: impl FnMut(usize, CollisionFilter) -> bool,
+    ) -> Result<Vec<Contact>, String> {
+        let mut hits = Vec::new();
+        self.visit_cast(domain, a, b, Capsule::RAY, include, |hit| hits.push(hit))?;
+        hits.sort_by(|x, y| {
+            x.fraction
+                .total_cmp(&y.fraction)
+                .then(x.object.cmp(&y.object))
+        });
+        Ok(hits)
+    }
+    fn visit_cast(
+        &self,
+        domain: &Domain,
+        a: DMat4,
+        b: DMat4,
+        body: Capsule,
+        mut include: impl FnMut(usize, CollisionFilter) -> bool,
+        mut visit: impl FnMut(Contact),
+    ) -> Result<(), String> {
         if !(body.valid() && hue_math::is_frame(a) && hue_math::is_frame(b)) {
             return Err("invalid cast".into());
         }
         let r = self.radius;
         let span = distance(r, a.x_axis, b.x_axis) + body.height;
-        let cells = domain.nearby(
-            a.x_axis,
-            span + self.reach.max(self.moving.reach),
-            r,
-            self.cell_budget,
-        )?;
         let start = body.axis(a, r);
         let end = body.axis(b, r);
-        let mut best: Option<Contact> = None;
-        let mut ids = Vec::new();
-        for image in cells {
-            ids.clear();
-            let ends = [start[0], start[1], end[0], end[1]];
-            broad::static_candidates(self, image, ends, body.radius, &mut ids);
-            self.moving
-                .tree
-                .get_or_init(|| self.object_tree(&self.moving.ids))
-                .query(image, ends, r, body.radius, &mut ids);
-            ids.sort_unstable();
-            *candidates += ids.len();
-            for &object in &ids {
+        let ends = [start[0], start[1], end[0], end[1]];
+        self.visit_candidates(
+            domain,
+            a.x_axis,
+            span,
+            ends,
+            body.radius,
+            |object, image| {
                 let c = &self.objects[object];
+                if !include(object, c.filter) {
+                    return Ok(());
+                }
+
                 let frame = image * c.frame;
-                if distance(r, a.x_axis, frame.x_axis) > span + c.extent + 1e-7 {
-                    continue;
+                if -hue_math::quotient::dot(a.x_axis, frame.x_axis)
+                    > ((span + c.extent + 1e-7) / r).cosh()
+                {
+                    return Ok(());
                 }
                 let Some((fraction, normal)) = c.hull.clip(frame, start, end, body.radius, r)
                 else {
-                    continue;
+                    return Ok(());
                 };
-                if best.is_some_and(|h| fraction >= h.fraction) {
-                    continue;
-                }
+
                 let point = a.x_axis.lerp(b.x_axis, fraction);
                 let point = point / (-dot(point, point)).sqrt();
                 let tangent = normal + point * dot(point, normal);
-                best = Some(Contact {
+                visit(Contact {
                     object,
                     fraction,
                     image,
                     normal: tangent / dot(tangent, tangent).sqrt(),
                 });
+                Ok(())
+            },
+        )
+    }
+
+    fn visit_candidates(
+        &self,
+        domain: &Domain,
+        origin: glam::DVec4,
+        span: f64,
+        ends: [glam::DVec4; 4],
+        padding: f64,
+        mut visit: impl FnMut(usize, DMat4) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut ids = Vec::new();
+        for image in domain.nearby(
+            origin,
+            span + self.reach.max(self.moving.reach),
+            self.radius,
+            self.cell_budget,
+        )? {
+            ids.clear();
+            broad::static_candidates(self, image, ends, padding, &mut ids);
+            self.moving
+                .tree
+                .get_or_init(|| self.object_tree(&self.moving.ids))
+                .query(image, ends, self.radius, padding, &mut ids);
+            ids.sort_unstable();
+            for &id in &ids {
+                visit(id, image)?;
             }
         }
-        Ok(best)
+        Ok(())
     }
 }
 
@@ -310,15 +378,33 @@ impl Scene {
         &self,
         domain: &Domain,
         frame: impl Fn(DVec3) -> DMat4,
+        pos: DVec3,
+        delta: DVec3,
+        body: Capsule,
+    ) -> Result<DVec3, String> {
+        self.slide_filtered(domain, frame, pos, delta, body, Layers::default())
+    }
+    pub fn slide_filtered(
+        &self,
+        domain: &Domain,
+        frame: impl Fn(DVec3) -> DMat4,
         mut pos: DVec3,
         mut delta: DVec3,
         body: Capsule,
+        layers: Layers,
     ) -> Result<DVec3, String> {
+        if !body.valid() || !pos.is_finite() || !delta.is_finite() || !(pos + delta).is_finite() {
+            return Err("invalid slide".into());
+        }
         for _ in 0..4 {
             if delta.length() < 1e-9 {
                 break;
             }
-            let Some(hit) = self.cast(domain, frame(pos), frame(pos + delta), body)? else {
+            let Some(hit) =
+                self.cast_where(domain, frame(pos), frame(pos + delta), body, |_, f| {
+                    f.blocks(layers)
+                })?
+            else {
                 return Ok(pos + delta);
             };
             // The cast parameter interpolates homogeneous endpoints. Recover

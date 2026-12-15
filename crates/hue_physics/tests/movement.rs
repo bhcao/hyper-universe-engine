@@ -148,7 +148,10 @@ fn dense_mesh_prunes_and_preserves_indices() {
         let f = |y| boost(DVec3::new(x, y, 0.025), 32.).unwrap();
         let mut count = 0;
         let hit = scene
-            .cast_counted(&space, f(1.), f(-1.), Capsule::RAY, &mut count)
+            .cast_where(&space, f(1.), f(-1.), Capsule::RAY, |_, _| {
+                count += 1;
+                true
+            })
             .unwrap()
             .unwrap();
         assert_eq!(hit.object, i * 64 + 32);

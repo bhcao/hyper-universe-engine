@@ -15,6 +15,7 @@
 
 //! Persistent contact constraints and sequential impulses.
 use super::{Contact, Convex, RigidBody, jacobian};
+use crate::{CollisionEvent, Phase};
 use crate::{
     Scene,
     broad::{BroadPhaseStats, Index, static_candidates},
@@ -22,10 +23,49 @@ use crate::{
 use glam::{DMat4, DVec3, DVec4};
 use hue_math::{
     motion::{components, tangent},
-    quotient::{Domain, distance},
+    quotient::Domain,
     transport,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+type Touch = ([usize; 2], bool);
+#[derive(Default, Clone)]
+struct History {
+    active: BTreeSet<Touch>,
+    events: Vec<CollisionEvent>,
+    substep: u32,
+}
+impl History {
+    fn update(&mut self, current: BTreeSet<Touch>) {
+        for &(objects, sensor) in self.active.difference(&current) {
+            self.events.push(CollisionEvent {
+                objects,
+                sensor,
+                phase: Phase::Ended,
+                substep: self.substep,
+            });
+        }
+        for &(objects, sensor) in &current {
+            let phase = if !self.active.contains(&(objects, sensor)) {
+                Phase::Started
+            } else if self.substep == 0 {
+                Phase::Stayed
+            } else {
+                continue;
+            };
+            self.events.push(CollisionEvent {
+                objects,
+                sensor,
+                phase,
+                substep: self.substep,
+            });
+        }
+        self.active = current;
+        self.substep += 1;
+    }
+}
 
 // A constraint row maps each body's local twist to a speed at the shared contact.
 #[derive(Clone, Copy)]
@@ -103,21 +143,6 @@ struct ContactPair<'a> {
 }
 
 impl ContactPair<'_> {
-    fn append(
-        &self,
-        out: &mut Vec<ConstraintPoint>,
-        r: f64,
-        h: f64,
-        margin: f64,
-        slop: f64,
-    ) -> Result<(), String> {
-        let [a, b] = self.shapes;
-        for point in a.manifold(b, self.frames, r, margin)? {
-            out.push(self.constraint(point, r, h, slop));
-        }
-        Ok(())
-    }
-
     fn constraint(&self, contact: Contact, r: f64, h: f64, slop: f64) -> ConstraintPoint {
         let pair = self.bodies;
         let [sa, sb] = self.shapes;
@@ -220,6 +245,8 @@ pub struct ContactSolver {
     pub slop: f64,
     pub image_budget: usize,
     points: Arc<Vec<ConstraintPoint>>,
+    history: History,
+    active_rows: Vec<usize>,
     pub stats: BroadPhaseStats,
 }
 
@@ -230,6 +257,8 @@ impl ContactSolver {
             margin: 0.003,
             slop: 0.0005,
             image_budget: 128,
+            history: History::default(),
+            active_rows: Vec::new(),
             points: Arc::default(),
             stats: BroadPhaseStats::default(),
         }
@@ -242,8 +271,16 @@ impl ContactSolver {
             .map(|p| (p.pair.objects, &p.contact, p.impulse.x))
     }
 
+    pub fn events(&self) -> &[CollisionEvent] {
+        &self.history.events
+    }
+    pub(super) fn begin(&mut self) {
+        self.history.events.clear();
+        self.history.substep = 0;
+    }
     pub fn clear_cache(&mut self) {
         self.points = Arc::default();
+        self.active_rows.clear();
     }
 
     pub(super) fn prepare(
@@ -253,7 +290,8 @@ impl ContactSolver {
         r: f64,
         h: f64,
         scene: Option<&Scene>,
-    ) -> Result<(), String> {
+        joints: &[super::Joint],
+    ) -> Result<bool, String> {
         if bodies.len() != self.colliders.len()
             || self.image_budget == 0
             || !(self.margin.is_finite()
@@ -262,6 +300,14 @@ impl ContactSolver {
                 && self.slop >= 0.)
         {
             return Err("invalid contact solver settings or collider count".into());
+        }
+        self.active_rows.clear();
+        if scene.is_some()
+            && bodies.iter().any(RigidBody::sleeping)
+            && !bodies.iter().any(RigidBody::awake)
+        {
+            self.history.update(self.history.active.clone());
+            return Ok(false);
         }
         let index = Index::build(domain, r, bodies, &self.colliders)?;
         let mut old = BTreeMap::new();
@@ -274,12 +320,39 @@ impl ContactSolver {
                 .push(point);
         }
         let object = |index: usize| scene.map_or(index, |s| s.moving.ids[index]);
+        let mut current = BTreeSet::new();
+        let mut append = |pair: ContactPair<'_>| -> Result<(), String> {
+            let mut objects = pair.pair.objects;
+            objects.sort_unstable();
+            let mut sensor = false;
+            if let Some(scene) = scene {
+                let [a, b] = objects.map(|i| scene.objects[i].filter);
+                if !a.layers.matches(b.layers) {
+                    return Ok(());
+                }
+                sensor = a.sensor || b.sensor;
+            }
+            if !sensor && pair.bodies.iter().all(|b| b.inverse_mass == 0.) {
+                return Ok(());
+            }
+            self.stats.narrow_pairs += 1;
+            let [a, b] = pair.shapes;
+            for contact in a.manifold(b, pair.frames, r, if sensor { 0. } else { self.margin })? {
+                if contact.separation <= if sensor { 0. } else { self.slop } {
+                    current.insert((objects, sensor));
+                }
+                if !sensor {
+                    points.push(pair.constraint(contact, r, h, self.slop));
+                }
+            }
+            Ok(())
+        };
         let mut ids = Vec::new();
         for (a, proxy) in index.proxies.iter().enumerate() {
             let Some(pa) = proxy else { continue };
             let fa = bodies[a].pose.frame;
             let sa = self.colliders[a].as_ref().unwrap();
-            let terrain = scene.filter(|s| bodies[a].inverse_mass > 0. && s.reach > 0.);
+            let terrain = scene.filter(|s| s.reach > 0.);
             if a + 1 == bodies.len() && terrain.is_none() {
                 continue;
             }
@@ -294,12 +367,14 @@ impl ContactSolver {
                 ids.sort_unstable();
                 self.stats.candidates += ids.len();
                 for &b in &ids {
-                    if b <= a || (bodies[a].inverse_mass == 0. && bodies[b].inverse_mass == 0.) {
+                    if b <= a {
                         continue;
                     }
                     let pb = index.proxies[b].as_ref().unwrap();
                     let fb = lift * pb.frame;
-                    if distance(r, fa.x_axis, fb.x_axis) > pad + pb.radius {
+                    if -hue_math::quotient::dot(fa.x_axis, fb.x_axis)
+                        > ((pad + pb.radius) / r).cosh()
+                    {
                         continue;
                     }
                     let pair = ContactPair {
@@ -312,8 +387,7 @@ impl ContactSolver {
                         shapes: [sa, self.colliders[b].as_ref().unwrap()],
                         frames: [fa, fb],
                     };
-                    pair.append(&mut points, r, h, self.margin, self.slop)?;
-                    self.stats.narrow_pairs += 1;
+                    append(pair)?;
                 }
                 let Some(scene) = terrain else { continue };
                 ids.clear();
@@ -323,7 +397,9 @@ impl ContactSolver {
                 for &id in &ids {
                     let object = &scene.objects[id];
                     let fb = lift * object.frame;
-                    if distance(r, fa.x_axis, fb.x_axis) > pad + object.extent {
+                    if -hue_math::quotient::dot(fa.x_axis, fb.x_axis)
+                        > ((pad + object.extent) / r).cosh()
+                    {
                         continue;
                     }
                     let fixed = RigidBody::fixed(fb);
@@ -337,24 +413,107 @@ impl ContactSolver {
                         shapes: [sa, &object.shape],
                         frames: [fa, fb],
                     };
-                    pair.append(&mut points, r, h, self.margin, self.slop)?;
-                    self.stats.narrow_pairs += 1;
+                    append(pair)?;
                 }
             }
         }
+        self.history.update(current);
+        Self::propagate(bodies, &points, joints);
         // Compute all restitution targets before applying any cached impulse.
-        for point in &mut points {
+        for (row, point) in points.iter_mut().enumerate() {
+            if !point.pair.awake(bodies) {
+                if let Some(p) = old.get_mut(&point.pair.objects).and_then(|v| v.pop()) {
+                    point.impulse = p.impulse;
+                }
+                continue;
+            }
+            self.active_rows.push(row);
             if let Some(previous) = old.get_mut(&point.pair.objects) {
                 point.warm_start(previous, bodies);
             }
         }
         self.points = Arc::new(points);
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn solve(&mut self, bodies: &mut [RigidBody]) {
-        for point in Arc::make_mut(&mut self.points) {
-            point.solve(bodies);
+        if self.active_rows.is_empty() {
+            return;
+        }
+        let points = Arc::make_mut(&mut self.points);
+        for &i in &self.active_rows {
+            points[i].solve(bodies);
+        }
+    }
+}
+
+impl Pair {
+    fn awake(self, bodies: &[RigidBody]) -> bool {
+        bodies[self.first].awake() || self.second.is_some_and(|b| bodies[b].awake())
+    }
+}
+impl ContactSolver {
+    // Sleep connected dynamic endpoints together. A shared static floor must
+    // never connect otherwise independent stacks.
+    fn propagate(bodies: &mut [RigidBody], points: &[ConstraintPoint], joints: &[super::Joint]) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let edges = points
+                .iter()
+                .filter_map(|p| Some((p.pair.first, p.pair.second?)))
+                .chain(joints.iter().map(|j| (j.a, j.b)));
+            for (a, b) in edges {
+                let Ok([a, b]) = bodies.get_disjoint_mut([a, b]) else {
+                    continue;
+                };
+                let time = if a.driven() || b.driven() {
+                    0.
+                } else if a.inverse_mass > 0. && b.inverse_mass > 0. {
+                    a.quiet.min(b.quiet)
+                } else {
+                    continue;
+                };
+                for body in [a, b] {
+                    if body.inverse_mass > 0. && body.quiet > time {
+                        body.quiet = time;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn rest(&self, bodies: &mut [RigidBody], joints: &[super::Joint], h: f64) {
+        // A free body can move arbitrarily slowly without being at rest.
+        let mut constrained = vec![false; bodies.len()];
+        for p in self.points.iter() {
+            constrained[p.pair.first] = true;
+            if let Some(i) = p.pair.second {
+                constrained[i] = true;
+            }
+        }
+        for j in joints {
+            constrained[j.a] = true;
+            constrained[j.b] = true;
+        }
+        for (b, constrained) in bodies.iter_mut().zip(constrained) {
+            if b.inverse_mass == 0. {
+                continue;
+            }
+            if !b.allow_sleep
+                || (!constrained && (b.pose.velocity != DVec3::ZERO || b.spin != DVec3::ZERO))
+                || b.pose.velocity.length_squared() > 0.0004
+                || b.spin.length_squared() > 0.0004
+            {
+                b.wake()
+            } else {
+                b.quiet = (b.quiet + h).min(0.5);
+            }
+        }
+        Self::propagate(bodies, &self.points, joints);
+        for b in bodies.iter_mut().filter(|b| b.sleeping()) {
+            b.pose.velocity = DVec3::ZERO;
+            b.spin = DVec3::ZERO;
         }
     }
 }

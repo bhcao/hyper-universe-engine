@@ -25,10 +25,17 @@ use hue_math::{
 mod contacts;
 mod convex;
 pub use contacts::ContactSolver;
-pub use convex::{Contact, Convex};
+pub use convex::{Contact, Convex, MassProperties};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RigidBody {
+    kinematic: bool,
+    quiet: f64,
+    previous_load: [DVec3; 2],
+    previous_gravity: DVec3,
+    /// Opt in to time-of-impact splitting for solid contacts.
+    pub ccd: bool,
+    pub allow_sleep: bool,
     pub pose: Pose,
     pub spin: DVec3,
     pub inverse_mass: f64,
@@ -39,8 +46,36 @@ pub struct RigidBody {
 }
 
 impl RigidBody {
+    pub fn kinematic(frame: DMat4) -> Self {
+        Self {
+            kinematic: true,
+            ..Self::fixed(frame)
+        }
+    }
+    pub fn is_kinematic(&self) -> bool {
+        self.kinematic
+    }
+    pub fn sleeping(&self) -> bool {
+        self.inverse_mass > 0. && self.allow_sleep && self.quiet >= 0.5
+    }
+    pub fn wake(&mut self) {
+        self.quiet = 0.;
+    }
+    fn driven(&self) -> bool {
+        self.kinematic && (self.pose.velocity != DVec3::ZERO || self.spin != DVec3::ZERO)
+    }
+    fn awake(&self) -> bool {
+        self.driven() || (self.inverse_mass > 0. && !self.sleeping())
+    }
+
     pub fn fixed(frame: DMat4) -> Self {
         Self {
+            kinematic: false,
+            quiet: 0.,
+            previous_load: [DVec3::ZERO; 2],
+            previous_gravity: DVec3::ZERO,
+            ccd: false,
+            allow_sleep: true,
             pose: Pose {
                 frame,
                 velocity: DVec3::ZERO,
@@ -64,7 +99,11 @@ impl RigidBody {
         Ok(body)
     }
     pub(crate) fn valid(&self) -> bool {
-        is_frame(self.pose.frame)
+        (!self.kinematic || self.inverse_mass == 0.)
+            && (self.kinematic
+                || self.inverse_mass > 0.
+                || (self.pose.velocity == DVec3::ZERO && self.spin == DVec3::ZERO))
+            && is_frame(self.pose.frame)
             && self.spin.is_finite()
             && self.pose.velocity.is_finite()
             && self.force.is_finite()
@@ -75,6 +114,7 @@ impl RigidBody {
                 || (self.inverse_mass == 0. && self.inverse_inertia == DVec3::ZERO))
     }
     pub fn impulse(&mut self, arm: DVec3, impulse: DVec3) {
+        self.wake();
         self.pose.velocity += impulse * self.inverse_mass;
         self.spin += self.inverse_inertia * arm.cross(impulse);
     }
@@ -83,7 +123,7 @@ impl RigidBody {
         self.torque += arm.cross(force);
     }
     fn accelerate(&mut self, dt: f64) {
-        if self.inverse_mass == 0. {
+        if self.inverse_mass == 0. || self.sleeping() {
             return;
         }
         self.pose.velocity += self.force * (dt * self.inverse_mass);
@@ -193,6 +233,9 @@ impl Joint {
         let [a, b] = bodies
             .get_disjoint_mut([self.a, self.b])
             .map_err(|_| "invalid body index")?;
+        if !a.awake() && !b.awake() {
+            return Ok(());
+        }
         let fa = a.pose.frame;
         let fb = self.image * b.pose.frame;
         let anchor_a = fa * boost(self.arm_a, r)?;
@@ -322,40 +365,101 @@ impl Mechanism {
         }
         if let Some((solver, _)) = &mut solver {
             solver.stats = Default::default();
+            solver.begin();
         }
         let mut next = self.clone();
         let h = dt / f64::from(substeps);
         let mut folds = vec![DMat4::IDENTITY; next.bodies.len()];
+        for b in &mut next.bodies {
+            let loads = [b.force, b.torque];
+            if loads != b.previous_load
+                || (b.sleeping() && (b.pose.velocity != DVec3::ZERO || b.spin != DVec3::ZERO))
+            {
+                b.wake();
+            }
+            b.previous_load = loads;
+        }
         for _ in 0..substeps {
+            if let Some((_, Some(scene))) = &solver
+                && (!scene.gravity.is_empty()
+                    || next
+                        .bodies
+                        .iter()
+                        .any(|b| b.previous_gravity != DVec3::ZERO))
+            {
+                let dynamic = |b: &RigidBody| b.inverse_mass > 0.;
+                let frames: Vec<_> = next
+                    .bodies
+                    .iter()
+                    .filter(|b| dynamic(b))
+                    .map(|b| b.pose.frame)
+                    .collect();
+                let accelerations = scene.gravity_batch(domain, &frames)?;
+                for (body, a) in next
+                    .bodies
+                    .iter_mut()
+                    .filter(|b| dynamic(b))
+                    .zip(accelerations)
+                {
+                    if body.sleeping() && !body.previous_gravity.abs_diff_eq(a, 1e-9) {
+                        body.wake();
+                    }
+                    body.previous_gravity = a;
+                    if !body.sleeping() {
+                        body.pose.velocity += a * h;
+                    }
+                }
+            }
             for b in &mut next.bodies {
                 b.accelerate(h);
             }
-            if let Some((s, scene)) = &mut solver {
-                s.prepare(&mut next.bodies, domain, r, h, *scene)?;
-            }
-            for _ in 0..iterations {
-                if let Some((s, _)) = &mut solver {
-                    s.solve(&mut next.bodies);
+            let mut remaining = h;
+            let mut splits = 0;
+            while remaining > 0. {
+                folds.fill(DMat4::IDENTITY);
+                if let Some((s, scene)) = &mut solver
+                    && !s.prepare(&mut next.bodies, domain, r, remaining, *scene, &next.joints)?
+                {
+                    break;
                 }
-                for joint in &next.joints {
-                    joint.solve(&mut next.bodies, r, 0.2 / h)?
+                for _ in 0..iterations {
+                    if let Some((s, _)) = &mut solver {
+                        s.solve(&mut next.bodies);
+                    }
+                    for joint in &next.joints {
+                        joint.solve(&mut next.bodies, r, 0.2 / remaining)?
+                    }
                 }
-            }
-            for (b, fold) in next.bodies.iter_mut().zip(&mut folds) {
-                if b.inverse_mass == 0. {
-                    continue;
+                let interval = if let Some((s, scene)) = &mut solver {
+                    s.impact_time(&next.bodies, domain, r, remaining, *scene)?
+                } else {
+                    remaining
+                };
+                if interval <= 0. || splits >= 32 {
+                    return Err("CCD split budget exceeded".into());
                 }
-                let trace = b.pose.advance(domain, r, h)?;
-                *fold = trace.transform;
-                b.pose.turn(DQuat::from_scaled_axis(b.spin * h))?;
-                if !b.valid() {
-                    return Err("invalid rigid motion".into());
+                remaining -= interval;
+                splits += 1;
+                for (b, fold) in next.bodies.iter_mut().zip(&mut folds) {
+                    if !b.awake() {
+                        continue;
+                    }
+                    let trace = b.pose.advance(domain, r, interval)?;
+                    *fold = trace.transform;
+                    b.pose.turn(DQuat::from_scaled_axis(b.spin * interval))?;
+                    if !b.valid() {
+                        return Err("invalid rigid motion".into());
+                    }
                 }
-            }
-            for joint in &mut next.joints {
-                joint.image = folds[joint.a] * joint.image * folds[joint.b].inverse();
-                if !is_frame(joint.image) {
-                    return Err("lost joint lift".into());
+                if let Some((s, Some(_))) = &solver {
+                    s.rest(&mut next.bodies, &next.joints, interval);
+                }
+                for joint in &mut next.joints {
+                    joint.image =
+                        folds[joint.a] * joint.image * hue_math::quotient::inverse(folds[joint.b]);
+                    if !is_frame(joint.image) {
+                        return Err("lost joint lift".into());
+                    }
                 }
             }
         }

@@ -16,7 +16,7 @@
 //! Scene owns the query geometry, evolving poses, joints and warm-start cache.
 use super::{
     BroadPhaseStats, Collider, Scene,
-    bvh::{Bounds, Tree},
+    bvh::Tree,
     rigid::{Contact, ContactSolver, Convex, Joint, Mechanism, RigidBody},
 };
 use glam::{DMat4, DVec3};
@@ -51,6 +51,7 @@ impl Collider {
         let extent = shape.radius(r)?;
         let (_, fold) = domain.representative(frame.x_axis)?;
         Ok(Self {
+            filter: CollisionFilter::default(),
             frame: fold * frame,
             extent,
             hull: shape.cast_hull(r),
@@ -66,7 +67,7 @@ impl Scene {
             ids.iter()
                 .map(|&id| {
                     let c = &self.objects[id];
-                    (id, Bounds::ball(c.frame.x_axis, self.radius, c.extent))
+                    (id, crate::bvh::ball(c.frame.x_axis, self.radius, c.extent))
                 })
                 .collect(),
         )
@@ -84,17 +85,30 @@ impl Scene {
             return Err("invalid body".into());
         }
         let object = Collider::new(domain, self.radius, body.pose.frame, shape.clone())?;
+        self.wake_all();
         let moving = &mut self.moving;
         let index = moving.ids.len();
         moving.reach = moving.reach.max(object.extent);
         moving.tree.take();
         moving.ids.push(self.objects.len());
         self.objects.push(object);
+        let mut body = body;
+        body.wake();
         moving.mechanism.bodies.push(body);
         moving.solver.colliders.push(Some(shape));
         Ok(index)
     }
 
+    pub fn insert_dynamic(
+        &mut self,
+        domain: &Domain,
+        frame: DMat4,
+        shape: &Convex,
+        density: f64,
+    ) -> Result<usize, String> {
+        let (body, collider) = shape.dynamic(frame, self.radius, density)?;
+        self.insert_body(domain, body, collider)
+    }
     pub fn bodies(&self) -> &[RigidBody] {
         &self.moving.mechanism.bodies
     }
@@ -120,6 +134,7 @@ impl Scene {
         self.moving.tree.take();
         self.moving.mechanism.bodies[index] = body;
         self.moving.solver.clear_cache();
+        self.wake_all();
         Ok(())
     }
 
@@ -141,6 +156,7 @@ impl Scene {
 
     pub fn add_joint(&mut self, joint: Joint) {
         self.moving.mechanism.joints.push(joint);
+        self.wake_all();
     }
 
     /// Advance all rigid shapes against each other and static geometry.
@@ -182,5 +198,96 @@ impl Scene {
     /// Last substep's manifold points and normal impulses, keyed by scene object IDs.
     pub fn contacts(&self) -> impl Iterator<Item = ([usize; 2], &Contact, f64)> {
         self.moving.solver.contacts()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layers {
+    pub membership: u32,
+    pub mask: u32,
+}
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            membership: u32::MAX,
+            mask: u32::MAX,
+        }
+    }
+}
+impl Layers {
+    pub fn matches(self, other: Self) -> bool {
+        self.membership & other.mask != 0 && other.membership & self.mask != 0
+    }
+}
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollisionFilter {
+    pub layers: Layers,
+    pub sensor: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Started,
+    Stayed,
+    Ended,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollisionEvent {
+    /// Sorted scene object IDs, independent of lift and contact count.
+    pub objects: [usize; 2],
+    pub sensor: bool,
+    pub phase: Phase,
+    pub substep: u32,
+}
+impl Scene {
+    pub fn set_filter(&mut self, object: usize, filter: CollisionFilter) -> Result<(), String> {
+        let c = self.objects.get_mut(object).ok_or("invalid collider")?;
+        if c.filter != filter {
+            c.filter = filter;
+            self.moving.solver.clear_cache();
+            self.wake_all();
+        }
+        Ok(())
+    }
+    pub fn filter(&self, object: usize) -> Option<CollisionFilter> {
+        self.objects.get(object).map(|o| o.filter)
+    }
+    /// Events from the last successful step. A trigger is a sensor with a Started handler.
+    pub fn events(&self) -> &[CollisionEvent] {
+        self.moving.solver.events()
+    }
+    pub fn wake_all(&mut self) {
+        for b in &mut self.moving.mechanism.bodies {
+            b.wake();
+        }
+    }
+    pub fn wake(&mut self, index: usize) -> Result<(), String> {
+        self.moving
+            .mechanism
+            .bodies
+            .get_mut(index)
+            .ok_or("invalid body")?
+            .wake();
+        Ok(())
+    }
+    pub fn drive(&mut self, index: usize, velocity: DVec3, spin: DVec3) -> Result<(), String> {
+        let b = self
+            .moving
+            .mechanism
+            .bodies
+            .get_mut(index)
+            .ok_or("invalid body")?;
+        if !b.is_kinematic() || !velocity.is_finite() || !spin.is_finite() {
+            return Err("expected kinematic body and finite velocities".into());
+        }
+        b.pose.velocity = velocity;
+        b.spin = spin;
+        Ok(())
+    }
+}
+
+impl CollisionFilter {
+    pub fn blocks(self, layers: Layers) -> bool {
+        !self.sensor && self.layers.matches(layers)
     }
 }

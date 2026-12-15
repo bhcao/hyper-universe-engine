@@ -19,6 +19,5 @@
 pub mod camera;
 pub mod emitters;
 pub mod gpu;
-pub mod lod;
 pub mod projection;
 pub mod transport;

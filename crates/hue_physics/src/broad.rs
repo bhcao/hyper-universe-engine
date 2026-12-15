@@ -15,7 +15,7 @@
 
 //! Conservative broad phase in the canonical Klein chart.
 use crate::{
-    bvh::{Bounds, Tree},
+    bvh::Tree,
     rigid::{Convex, RigidBody},
 };
 use glam::{DMat4, DVec4};
@@ -28,6 +28,7 @@ pub struct BroadPhaseStats {
     /// Shape pairs sent to the manifold generator across all lifts.
     pub narrow_pairs: usize,
     pub lifts: usize,
+    pub ccd_splits: usize,
 }
 
 pub(crate) struct Proxy {
@@ -58,7 +59,7 @@ impl Index {
             };
             let radius = shape.radius(r)?;
             let (point, fold) = domain.representative(body.pose.frame.x_axis)?;
-            bounds.push((i, Bounds::ball(point, r, radius)));
+            bounds.push((i, crate::bvh::ball(point, r, radius)));
             proxies.push(Some(Proxy {
                 frame: fold * body.pose.frame,
                 radius,

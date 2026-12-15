@@ -13,98 +13,48 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-//! Stackless median-split BVH in a Klein chart. Leaves keep caller IDs.
+//! Conservative Klein-chart sweeps against Parry's BVH.
 use glam::{DMat4, DVec3, DVec4};
+use parry3d_f64::{
+    bounding_volume::{Aabb, BoundingVolume},
+    na::{Point3, Vector3},
+    partitioning::Bvh,
+    query::{Ray, RayCast},
+};
 
-#[derive(Clone, Copy)]
-pub(crate) struct Bounds {
-    lo: DVec3,
-    hi: DVec3,
+fn point(v: DVec3) -> Point3<f64> {
+    v.to_array().into()
 }
-
-impl Bounds {
-    pub fn of(points: &[DVec3]) -> Self {
-        Self {
-            lo: points
-                .iter()
-                .copied()
-                .fold(DVec3::splat(f64::INFINITY), DVec3::min),
-            hi: points
-                .iter()
-                .copied()
-                .fold(DVec3::splat(f64::NEG_INFINITY), DVec3::max),
-        }
-    }
-    // Klein projection contracts distances. A metric ball fits in this
-    // axis-aligned box, including close to a fundamental cell boundary.
-    pub fn ball(p: DVec4, r: f64, radius: f64) -> Self {
-        let center = DVec3::new(p.y, p.z, p.w) * (r / p.x);
-        let pad = DVec3::splat(radius + 1e-7);
-        Self {
-            lo: center - pad,
-            hi: center + pad,
-        }
-    }
-
-    fn overlaps(self, b: Self) -> bool {
-        self.lo.cmple(b.hi).all() && self.hi.cmpge(b.lo).all()
-    }
+pub(crate) type Bounds = Aabb;
+pub(crate) fn bounds(points: &[DVec3]) -> Bounds {
+    Aabb::from_points(points.iter().copied().map(point))
 }
-struct Node {
-    bounds: Bounds,
-    skip: usize,
-    leaves: std::ops::Range<usize>,
+// Klein projection contracts metric distances.
+pub(crate) fn ball(p: DVec4, r: f64, radius: f64) -> Bounds {
+    let center = DVec3::new(p.y, p.z, p.w) * (r / p.x);
+    Aabb::from_half_extents(point(center), Vector3::repeat(radius + 1e-7))
 }
 pub(crate) struct Tree {
     frame: DMat4,
-    nodes: Vec<Node>,
+    tree: Bvh,
     ids: Vec<usize>,
 }
 impl Tree {
     pub fn new(frame: DMat4, first: usize, bounds: Vec<Bounds>) -> Self {
-        let items: Vec<_> = bounds
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| (first + i, b))
-            .collect();
-        Self::indexed(frame, items)
-    }
-    pub fn indexed(frame: DMat4, mut items: Vec<(usize, Bounds)>) -> Self {
-        let mut tree = Self {
+        Self {
             frame,
-            nodes: vec![],
-            ids: vec![],
-        };
-        if !items.is_empty() {
-            tree.build(&mut items);
+            tree: Bvh::from_leaves(Default::default(), &bounds),
+            ids: (first..first + bounds.len()).collect(),
         }
-        tree
     }
-    fn build(&mut self, items: &mut [(usize, Bounds)]) {
-        let bounds = items.iter().fold(items[0].1, |a, (_, b)| Bounds {
-            lo: a.lo.min(b.lo),
-            hi: a.hi.max(b.hi),
-        });
-        let root = self.nodes.len();
-        self.nodes.push(Node {
-            bounds,
-            skip: 0,
-            leaves: 0..0,
-        });
-        if items.len() <= 6 {
-            let start = self.ids.len();
-            self.ids.extend(items.iter().map(|item| item.0));
-            self.nodes[root].leaves = start..self.ids.len();
-        } else {
-            let axis = (bounds.hi - bounds.lo).max_position();
-            let mid = items.len() / 2;
-            let key = |b: Bounds| b.lo[axis] + b.hi[axis];
-            items.select_nth_unstable_by(mid, |a, b| key(a.1).total_cmp(&key(b.1)));
-            let (left, right) = items.split_at_mut(mid);
-            self.build(left);
-            self.build(right);
+    pub fn indexed(frame: DMat4, items: Vec<(usize, Bounds)>) -> Self {
+        // Dense leaf indices avoid allocating up to the largest scene ID.
+        let (ids, boxes): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        Self {
+            frame,
+            tree: Bvh::from_leaves(Default::default(), &boxes),
+            ids,
         }
-        self.nodes[root].skip = self.nodes.len();
     }
     pub fn query(
         &self,
@@ -114,38 +64,51 @@ impl Tree {
         padding: f64,
         out: &mut Vec<usize>,
     ) {
-        let local = (image * self.frame).inverse();
+        let local = hue_math::quotient::inverse(image * self.frame);
         let points = ends.map(|p| {
             let q = local * p;
             DVec3::new(q.y, q.z, q.w) * (radius / q.x)
         });
         // Positive homogeneous weights keep the entire sweep inside this hull.
-        let mut swept = Bounds::of(&points);
+        let swept = bounds(&points).loosened(padding + 1e-7);
         let margin = DVec3::splat(padding + 1e-7);
-        swept.lo -= margin;
-        swept.hi += margin;
         // Clip the chord against the node expanded by the maximum
         // endpoint spine offsets. This also prunes long diagonal rays.
         let extra = (points[1] - points[0])
             .abs()
             .max((points[3] - points[2]).abs())
             + margin;
-        let mut i = 0;
-        while i < self.nodes.len() {
-            let n = &self.nodes[i];
-            let bounds = super::Solid {
-                min: n.bounds.lo - extra,
-                max: n.bounds.hi + extra,
-            };
-            if !swept.overlaps(n.bounds)
-                || (!bounds.contains(points[0])
-                    && bounds.hit(points[0], points[2] - points[0]).is_none())
-            {
-                i = n.skip;
-                continue;
-            }
-            out.extend_from_slice(&self.ids[n.leaves.clone()]);
-            i += 1;
+        let extra = Vector3::from(extra.to_array());
+        let ray = Ray::new(point(points[0]), point(points[2]) - point(points[0]));
+        out.extend(
+            self.tree
+                .leaves(|node| {
+                    let a = node.aabb();
+                    a.intersects(&swept)
+                        && Aabb::new(a.mins - extra, a.maxs + extra).intersects_local_ray(&ray, 1.)
+                })
+                .map(|i| self.ids[i as usize]),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_queries_preserve_sparse_scene_ids() {
+        let center = ball(DVec4::X, 128., 0.5);
+        let far = bounds(&[DVec3::splat(5.), DVec3::splat(6.)]);
+        for items in [
+            vec![(42, center)],
+            vec![(3, far), (42, center)],
+            vec![(42, center), (3, far), (900, far)],
+        ] {
+            let tree = Tree::indexed(DMat4::IDENTITY, items);
+            let mut hits = Vec::new();
+            tree.query(DMat4::IDENTITY, [DVec4::X; 4], 128., 0., &mut hits);
+            assert_eq!(hits, [42]);
         }
     }
 }

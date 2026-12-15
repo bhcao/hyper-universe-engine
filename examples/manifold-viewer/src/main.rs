@@ -16,6 +16,7 @@
 //! Inspect one fundamental cell, cross a paired face, then fly freely.
 mod cell;
 mod guide;
+mod metrics;
 mod scene;
 
 use bevy::{
@@ -70,6 +71,8 @@ struct Viewer {
     shadows: bool,
     curved: bool,
     fast: bool,
+    culling: bool,
+    clustered: bool,
     wire: bool,
     chase: bool,
     hud: bool,
@@ -145,6 +148,8 @@ fn main() -> Result<(), String> {
         shadows: false,
         curved: true,
         fast: false,
+        culling: true,
+        clustered: true,
         wire: true,
         chase: false,
         hud: true,
@@ -181,12 +186,13 @@ fn main() -> Result<(), String> {
         }),
         ProjectionPlugin,
     ));
+    metrics::install(&mut app);
     if flag("--fairy") {
         let command =
             DebugCommandInfo::new("viewer/view", "Inspect or select a manifold and viewpoint.")
                 .params(concat!(
                     "Optional map name, mode (cell/cross/fly), face (1-based), ",
-                    "progress (0..1), lights (0..15), curved and hud."
+                    "progress (0..1), lights (0..15), curved, clustered, culling, debug and hud."
                 ));
         app.add_plugins((
             bevy_fairy::DebuggerPlugin::default(),
@@ -263,6 +269,12 @@ fn controls(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut viewer: ResMut
     if keys.just_pressed(F3) {
         v.debug = !v.debug;
     }
+    if keys.just_pressed(F5) {
+        v.clustered = !v.clustered;
+    }
+    if keys.just_pressed(F4) {
+        v.culling = !v.culling;
+    }
     if keys.just_pressed(KeyG) {
         v.wire = !v.wire;
     }
@@ -325,6 +337,8 @@ fn navigate(
 ) {
     let v = &mut *viewer;
     view.curved_lighting = v.curved;
+    view.culling = v.culling;
+    view.clustered = v.clustered;
     let mut camera = CameraRig::default();
     match v.mode {
         Mode::Cell => {}
@@ -361,6 +375,8 @@ fn preview(
     In(config): In<Value>,
     mut viewer: ResMut<Viewer>,
     stats: Option<Res<hue_render::gpu::ProjectionStats>>,
+    metrics: Res<metrics::Metrics>,
+    visibility: Res<hue_render::projection::VisibilityStats>,
 ) -> Result<Value, String> {
     let v = &mut *viewer;
     let map = match config["map"].as_str() {
@@ -407,6 +423,9 @@ fn preview(
     }
     v.lights = lights as u8;
     v.curved = config["curved"].as_bool().unwrap_or(v.curved);
+    v.clustered = config["clustered"].as_bool().unwrap_or(v.clustered);
+    v.debug = config["debug"].as_bool().unwrap_or(v.debug);
+    v.culling = config["culling"].as_bool().unwrap_or(v.culling);
     v.hud = config["hud"].as_bool().unwrap_or(v.hud);
     let pair = &v.cell().faces[v.face];
     Ok(json!({
@@ -419,6 +438,16 @@ fn preview(
         "crossings": v.crossings,
         "lights": v.lights,
         "hud": v.hud,
+        "culling":v.culling,
+        "clustered":v.clustered,
+        "mean_lights":stats.as_ref().map(|s|s.mean_lights),
+        "lights_loaded":stats.as_ref().map(|s|s.light_images),
+        "multidraw_sets":metrics.sets(),
+        "opaque_ms":metrics.opaque,
+        "compute_ms":metrics.compute,
+        "mesh_buffers":visibility.shared_meshes,
+        "cache_hits":visibility.cache_hits,
+        "cpu_us":visibility.projection_us as u64,
         "previous_gpu_images": stats.map(|s| s.images)
     }))
 }

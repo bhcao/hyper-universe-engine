@@ -101,14 +101,14 @@ impl Asset {
             if !crate::is_frame(g) {
                 return Err("invalid generator".into());
             }
-            for h in [g, g.inverse()] {
+            for h in [g, crate::quotient::inverse(g)] {
                 if faces
                     .iter()
                     .any(|f: &Face| DMat4::from_cols_array_2d(&f.pairing).abs_diff_eq(h, 1e-8))
                 {
                     continue;
                 }
-                let normal = h.inverse().x_axis - DVec4::X;
+                let normal = crate::quotient::inverse(h).x_axis - DVec4::X;
                 generators.push(h.to_cols_array_2d());
                 faces.push(Face {
                     normal,
